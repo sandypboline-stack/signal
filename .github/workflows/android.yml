@@ -20,29 +20,33 @@ jobs:
   build:
     name: Detect Project and Build APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-      # 1. Ambil source repository
+      # 1. Checkout source terbaru
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # 2. Java
+      # 2. Java 17
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 3. Deteksi ZIP atau source langsung
+      # 3. Deteksi dan ekstrak project
       - name: Detect and Extract Android Project
         id: project
         shell: bash
         env:
           PROJECT_ZIP: ${{ inputs.project_zip }}
         run: |
+          set -euo pipefail
+
           python3 <<'PY'
           import os
-          import sys
           import zipfile
           from pathlib import Path, PurePosixPath
 
@@ -58,18 +62,12 @@ jobs:
           def valid_project(folder):
               settings = any(
                   (folder / name).is_file()
-                  for name in (
-                      "settings.gradle",
-                      "settings.gradle.kts"
-                  )
+                  for name in ("settings.gradle", "settings.gradle.kts")
               )
 
               app_build = any(
                   (folder / "app" / name).is_file()
-                  for name in (
-                      "build.gradle",
-                      "build.gradle.kts"
-                  )
+                  for name in ("build.gradle", "build.gradle.kts")
               )
 
               return settings and app_build
@@ -96,13 +94,10 @@ jobs:
               candidate = (workspace / requested_zip).resolve()
 
               if workspace not in candidate.parents or not candidate.is_file():
-                  raise SystemExit(
-                      "ZIP tidak ditemukan atau path ZIP tidak valid: "
-                      + requested_zip
-                  )
+                  raise SystemExit("ZIP tidak ditemukan: " + requested_zip)
 
               if candidate.suffix.lower() != ".zip":
-                  raise SystemExit("File yang dipilih bukan ZIP.")
+                  raise SystemExit("File bukan ZIP.")
 
               selected_zip = candidate
 
@@ -117,13 +112,13 @@ jobs:
 
               elif len(root_zips) > 1:
                   raise SystemExit(
-                      "Ditemukan beberapa ZIP. Isi input project_zip "
-                      "dengan nama ZIP yang ingin digunakan."
+                      "Ditemukan beberapa ZIP. Isi project_zip "
+                      "dengan nama ZIP terbaru yang ingin digunakan."
                   )
 
           if selected_zip:
               print("Mode: ZIP")
-              print("ZIP:", selected_zip.name)
+              print("Menggunakan:", selected_zip.name)
 
               extract_dir.mkdir(parents=True, exist_ok=True)
 
@@ -133,27 +128,29 @@ jobs:
                       relative = PurePosixPath(name)
 
                       if relative.is_absolute() or ".." in relative.parts:
-                          raise SystemExit(
-                              "ZIP ditolak karena memiliki path tidak aman: "
-                              + name
-                          )
+                          raise SystemExit("Path ZIP tidak aman: " + name)
 
                       unix_mode = (item.external_attr >> 16) & 0o170000
 
                       if unix_mode == 0o120000:
-                          raise SystemExit(
-                              "ZIP ditolak karena mengandung symbolic link."
-                          )
+                          raise SystemExit("Symbolic link ZIP ditolak.")
 
-                      destination = (extract_dir / Path(*relative.parts)).resolve()
+                      destination = (
+                          extract_dir / Path(*relative.parts)
+                      ).resolve()
 
-                      if destination != extract_dir and extract_dir not in destination.parents:
-                          raise SystemExit("Path ZIP keluar dari folder ekstraksi.")
+                      if (
+                          destination != extract_dir
+                          and extract_dir not in destination.parents
+                      ):
+                          raise SystemExit("Path keluar folder ekstraksi.")
 
                       if item.is_dir():
                           destination.mkdir(parents=True, exist_ok=True)
                       else:
-                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          destination.parent.mkdir(
+                              parents=True, exist_ok=True
+                          )
 
                           with archive.open(item) as source:
                               with open(destination, "wb") as target:
@@ -175,22 +172,22 @@ jobs:
 
           if not projects:
               raise SystemExit(
-                  "Project Android tidak ditemukan. Pastikan terdapat "
-                  "settings.gradle(.kts) dan app/build.gradle(.kts)."
+                  "Project Android tidak ditemukan. "
+                  "Periksa settings.gradle dan app/build.gradle."
               )
 
           projects.sort(key=lambda p: (len(p.parts), str(p)))
 
           shallowest = len(projects[0].parts)
-          matches = [p for p in projects if len(p.parts) == shallowest]
+          matches = [
+              p for p in projects if len(p.parts) == shallowest
+          ]
 
           if len(matches) > 1:
-              print("Beberapa project Android ditemukan:")
               for p in matches:
-                  print(" -", p)
-              raise SystemExit(
-                  "Project ambigu. Sisakan satu project atau atur isi ZIP."
-              )
+                  print("Project:", p)
+
+              raise SystemExit("Project ambigu. Ditemukan lebih dari satu.")
 
           project = matches[0]
 
@@ -211,21 +208,18 @@ jobs:
               output.write(f"project_dir={relative_project}\n")
               output.write(f"artifact_base={artifact_base}\n")
 
-          print("Project ditemukan:", project)
-          print("Nama artifact:", artifact_base)
+          print("Project:", project)
+          print("Artifact:", artifact_base)
           PY
 
-      # 4. Siapkan Android SDK tanpa setup-android
+      # 4. Setup Android SDK
       - name: Setup Android SDK
-        id: android_sdk
         shell: bash
         run: |
           set -euo pipefail
 
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-
-          mkdir -p "$ANDROID_HOME"
 
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -235,17 +229,12 @@ jobs:
             | sort -V | tail -n 1)"
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager tidak ditemukan di Android SDK."
-            echo "Periksa instalasi Android Command-line Tools runner."
+            echo "::error::sdkmanager tidak ditemukan."
             exit 1
           fi
 
-          echo "Menggunakan sdkmanager: $SDKMANAGER"
-
-          # Terima lisensi tanpa memasang paket SDK bernama 'tools'
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
-          # Deteksi compileSdk dan buildToolsVersion project
           PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
 
           python3 - "$PROJECT_DIR" <<'PY'
@@ -254,13 +243,14 @@ jobs:
           from pathlib import Path
 
           project = Path(sys.argv[1])
-          files = [
-              project / "app" / "build.gradle",
-              project / "app" / "build.gradle.kts",
-          ]
 
           compile_sdk = 35
           build_tools = "35.0.0"
+
+          files = [
+              project / "app" / "build.gradle",
+              project / "app" / "build.gradle.kts"
+          ]
 
           for file in files:
               if not file.is_file():
@@ -269,7 +259,7 @@ jobs:
               content = file.read_text(errors="ignore")
 
               match = re.search(
-                  r'compileSdk(?:Version)?\s*(?:=|\()\s*(\d+)',
+                  r'compileSdk(?:Version)?\s*(?:=|\s|\()\s*(\d+)',
                   content
               )
 
@@ -286,32 +276,59 @@ jobs:
 
               break
 
-          print(f"compileSdk={compile_sdk}")
-          print(f"buildToolsVersion={build_tools}")
-
           with open("sdk_config.env", "w") as f:
               f.write(f"COMPILE_SDK={compile_sdk}\n")
               f.write(f"BUILD_TOOLS={build_tools}\n")
+
+          print("Compile SDK:", compile_sdk)
+          print("Build Tools:", build_tools)
           PY
 
           source sdk_config.env
-
-          echo "Memasang SDK yang diperlukan..."
 
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-${COMPILE_SDK}" \
             "build-tools;${BUILD_TOOLS}"
 
-          echo "SDK berhasil disiapkan."
+      # 5. Stabilkan konfigurasi Gradle
+      - name: Configure Gradle Stability
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
 
-      # 5. Siapkan Gradle
+          cd "$PROJECT_DIR"
+
+          touch gradle.properties
+
+          cat >> gradle.properties <<'EOF'
+
+          # CyberXCodeManager - Stable Build Configuration
+          org.gradle.parallel=false
+          org.gradle.workers.max=1
+          org.gradle.configureondemand=false
+          org.gradle.configuration-cache=false
+          org.gradle.daemon=false
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+
+          kotlin.code.style=official
+          kotlin.incremental=false
+          kotlin.compiler.execution.strategy=in-process
+          EOF
+
+          echo "Gradle configuration:"
+          cat gradle.properties
+
+      # 6. Setup Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+          cache-disabled: true
 
-      # 6. Build APK debug
+      # 7. Build APK
       - name: Build Debug APK
         shell: bash
         env:
@@ -321,10 +338,7 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          echo "Project directory: $(pwd)"
-          echo "Memeriksa file Gradle..."
-
-          ls -la
+          echo "Project: $(pwd)"
 
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
@@ -333,16 +347,30 @@ jobs:
             GRADLE="gradle"
           fi
 
-          echo "Memulai build APK..."
+          "$GRADLE" --stop || true
+
+          echo "Cleaning project..."
 
           "$GRADLE" \
             --no-daemon \
-            --stacktrace \
-            assembleDebug
+            --no-parallel \
+            --max-workers=1 \
+            --no-configuration-cache \
+            clean
 
-          echo "Build APK selesai."
+          echo "Building APK..."
 
-      # 7. Pastikan APK tersedia
+          "$GRADLE" \
+            --no-daemon \
+            --no-parallel \
+            --max-workers=1 \
+            --no-configuration-cache \
+            :app:assembleDebug \
+            --stacktrace
+
+          echo "BUILD SUCCESS"
+
+      # 8. Validasi APK
       - name: Check APK
         id: apk
         shell: bash
@@ -354,20 +382,22 @@ jobs:
           APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
 
           if [ ! -d "$APK_DIR" ]; then
-            echo "::error::Folder APK debug tidak ditemukan."
+            echo "::error::Folder APK tidak ditemukan."
             exit 1
           fi
 
-          find "$APK_DIR" -type f -name "*.apk" -print
+          APK_COUNT="$(find "$APK_DIR" -type f -name '*.apk' | wc -l)"
 
-          if ! find "$APK_DIR" -type f -name "*.apk" -print -quit | grep -q .; then
+          if [ "$APK_COUNT" -eq 0 ]; then
             echo "::error::APK tidak berhasil dibuat."
             exit 1
           fi
 
-          echo "APK siap diunggah."
+          find "$APK_DIR" -type f -name '*.apk' -print
 
-      # 8. Upload APK
+          echo "APK berhasil dibuat."
+
+      # 9. Upload APK
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
